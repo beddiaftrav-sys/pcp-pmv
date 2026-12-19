@@ -1,0 +1,402 @@
+#!/usr/bin/python3
+"""pcp / pmv — نسخ ونقل الملفات مع شريط تقدّم جميل في الطرفية.
+
+    pcp  SOURCE... DEST     نسخ
+    pmv  SOURCE... DEST     نقل
+"""
+from __future__ import annotations
+
+import argparse
+import errno
+import os
+import shutil
+import stat
+import sys
+import time
+from pathlib import Path
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
+from rich.table import Table
+from rich.text import Text
+
+__version__ = "1.0.0"
+
+CHUNK = 4 * 1024 * 1024          # حجم القراءة/الكتابة
+SYNC_EVERY = 64 * 1024 * 1024    # تفريغ دوري إلى القرص ليكون التقدّم صادقا (مهم مع USB)
+
+console = Console(highlight=False)
+_partial: Path | None = None     # الملف المؤقت الجاري كتابته (يُحذف عند الإلغاء)
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def duration(s: float) -> str:
+    s = int(round(s))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m {sec:02d}s"
+    if m:
+        return f"{m}m {sec:02d}s"
+    return f"{max(sec, 0)}s"
+
+
+def shorten(name: str, width: int) -> str:
+    if len(name) <= width:
+        return name
+    keep = width - 1
+    head = keep * 2 // 3
+    return name[:head] + "…" + name[len(name) - (keep - head):]
+
+
+def die(msg: str, code: int = 2):
+    console.print(f"[bold red]✘[/] {msg}")
+    sys.exit(code)
+
+
+def eta_column():
+    try:
+        return TimeRemainingColumn(compact=True)
+    except TypeError:  # rich قديم (< 12)
+        return TimeRemainingColumn()
+
+
+# ───────────────────────── التخطيط ─────────────────────────
+
+def resolve_targets(sources: list[Path], dest: Path) -> list[tuple[Path, Path]]:
+    """يحدد الوجهة النهائية لكل مصدر بنفس قواعد cp/mv."""
+    if dest.is_dir():
+        return [(s, dest / s.name) for s in sources]
+    if len(sources) > 1:
+        die(f"الوجهة [bold]{dest}[/] ليست مجلدا، ولا يمكن وضع عدة مصادر فيها.")
+    if not dest.parent.exists():
+        die(f"المجلد [bold]{dest.parent}[/] غير موجود.")
+    return [(sources[0], dest)]
+
+
+def build_plan(pairs, status):
+    """يمسح المصادر ويعيد (dirs, items, total_bytes).
+
+    dirs  : [(src_dir, dst_dir)] بترتيب من الأعلى إلى الأسفل
+    items : [(kind, src, dst, size)]  kind ∈ {file, link}
+    """
+    dirs, items, skipped = [], [], []
+    total = 0
+
+    def add(src: Path, dst: Path):
+        nonlocal total
+        try:
+            st = os.lstat(src)
+        except OSError as e:
+            skipped.append((src, e.strerror))
+            return
+        if stat.S_ISLNK(st.st_mode):
+            items.append(("link", src, dst, 0))
+        elif stat.S_ISREG(st.st_mode):
+            items.append(("file", src, dst, st.st_size))
+            total += st.st_size
+        elif stat.S_ISDIR(st.st_mode):
+            dirs.append((src, dst))
+            try:
+                entries = sorted(os.scandir(src), key=lambda e: e.name)
+            except OSError as e:
+                skipped.append((src, e.strerror))
+                return
+            for e in entries:
+                add(Path(e.path), dst / e.name)
+        else:
+            skipped.append((src, "ملف خاص (تم تجاهله)"))
+        if len(items) % 200 == 0:
+            status.update(f"[cyan]جارٍ الفحص…[/] {len(items)} ملف · {human(total)}")
+
+    for src, dst in pairs:
+        add(src, dst)
+    return dirs, items, total, skipped
+
+
+# ───────────────────────── النسخ ─────────────────────────
+
+def copy_file(src: Path, dst: Path, on_bytes):
+    global _partial
+    tmp = dst.with_name(f".{dst.name}.part")
+    if len(tmp.name.encode()) > 255:
+        tmp = dst.with_name(f".pcp-{os.getpid()}.part")
+    _partial = tmp
+    buf = bytearray(CHUNK)
+    view = memoryview(buf)
+    unsynced = 0
+    can_sync = True
+    with open(src, "rb", buffering=0) as fi, open(tmp, "wb", buffering=0) as fo:
+        while n := fi.readinto(buf):
+            off = 0
+            while off < n:
+                off += fo.write(view[off:n])
+            on_bytes(n)
+            unsynced += n
+            if can_sync and unsynced >= SYNC_EVERY:
+                try:
+                    os.fdatasync(fo.fileno())
+                except OSError:
+                    can_sync = False
+                unsynced = 0
+        if can_sync and unsynced and fi.tell() >= SYNC_EVERY:
+            try:
+                os.fdatasync(fo.fileno())
+            except OSError:
+                pass
+    shutil.copystat(src, tmp, follow_symlinks=False)
+    os.replace(tmp, dst)
+    _partial = None
+
+
+def copy_link(src: Path, dst: Path):
+    target = os.readlink(src)
+    if os.path.lexists(dst):
+        os.unlink(dst)
+    os.symlink(target, dst)
+
+
+def cleanup_partial():
+    global _partial
+    if _partial is not None:
+        try:
+            os.unlink(_partial)
+        except OSError:
+            pass
+        _partial = None
+
+
+# ───────────────────────── البرنامج ─────────────────────────
+
+def main():
+    prog = Path(sys.argv[0]).name
+    ap = argparse.ArgumentParser(
+        prog=prog,
+        description="نسخ (pcp) أو نقل (pmv) الملفات والمجلدات مع شريط تقدّم.",
+    )
+    ap.add_argument("sources", nargs="+", metavar="SOURCE", help="ملف أو مجلد مصدر")
+    ap.add_argument("dest", metavar="DEST", help="الوجهة")
+    ap.add_argument("-m", "--move", action="store_true", help="نقل بدل النسخ")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("-f", "--force", action="store_true", help="استبدال الملفات الموجودة دون سؤال")
+    g.add_argument("-n", "--no-clobber", action="store_true", help="تخطي الملفات الموجودة دون سؤال")
+    ap.add_argument("-V", "--version", action="version", version=f"pcp-pmv {__version__}")
+    args = ap.parse_args()
+
+    move = args.move or prog in ("pmv", "nmv")
+    verb, done_verb, color = ("Moving", "Moved", "magenta") if move else ("Copying", "Copied", "cyan")
+
+    sources = [Path(s.rstrip("/") or "/") for s in args.sources]
+    dest = Path(args.dest)
+    for s in sources:
+        if not os.path.lexists(s):
+            die(f"المصدر غير موجود: [bold]{s}[/]")
+
+    pairs = resolve_targets(sources, dest)
+    for src, dst in pairs:
+        rs, rd = src.resolve(), dst.resolve()
+        if rs == rd:
+            die(f"المصدر والوجهة هما نفس الملف: [bold]{src}[/]")
+        if src.is_dir() and not src.is_symlink() and rs in rd.parents:
+            die(f"لا يمكن وضع المجلد [bold]{src}[/] داخل نفسه.")
+        if dst.is_dir() and not dst.is_symlink() and not (src.is_dir() and not src.is_symlink()):
+            die(f"لا يمكن استبدال المجلد [bold]{dst}[/] بملف.")
+
+    started = time.monotonic()
+    renamed = 0  # عناصر نُقلت فورا بإعادة التسمية (نفس القرص)
+
+    # النقل داخل نفس نظام الملفات فوري: rename فقط
+    if move:
+        remaining = []
+        for src, dst in pairs:
+            if not os.path.lexists(dst):
+                try:
+                    os.rename(src, dst)
+                    renamed += 1
+                    continue
+                except OSError as e:
+                    if e.errno != errno.EXDEV:
+                        die(f"{src}: {e.strerror}", 1)
+            remaining.append((src, dst))
+        pairs = remaining
+
+    with console.status("[cyan]جارٍ الفحص…[/]", spinner="dots") as status:
+        dirs, items, total, skipped = build_plan(pairs, status)
+
+    # التعارضات: نسأل مرة واحدة قبل البدء
+    conflicts = [it for it in items if os.path.lexists(it[2])]
+    for _, _, dst, _ in conflicts:
+        if dst.is_dir() and not dst.is_symlink():
+            die(f"لا يمكن استبدال المجلد [bold]{dst}[/] بملف.")
+    skip_existing = False
+    if conflicts and not args.force:
+        if args.no_clobber:
+            skip_existing = True
+        else:
+            console.print(f"[yellow]⚠[/]  [bold]{len(conflicts)}[/] ملف موجود مسبقا في الوجهة، مثلا:")
+            for _, _, dst, _ in conflicts[:5]:
+                console.print(f"   [dim]{dst}[/]")
+            if not sys.stdin.isatty():
+                die("استعمل -f للاستبدال أو -n للتخطي.")
+            ans = console.input("   \\[[bold]o[/]] استبدال الكل   \\[[bold]s[/]] تخطي الكل   \\[[bold]a[/]] إلغاء  › ").strip().lower()
+            if ans in ("o", "y"):
+                pass
+            elif ans == "s":
+                skip_existing = True
+            else:
+                die("أُلغيت العملية.", 130)
+    if skip_existing:
+        keep = {id(it) for it in conflicts}
+        total -= sum(it[3] for it in conflicts)
+        items = [it for it in items if id(it) not in keep]
+    n_skipped_existing = len(conflicts) if skip_existing else 0
+
+    errors: list[tuple[Path, str]] = list(skipped)
+    copied_files = 0
+    copied_bytes = 0
+
+    if items or dirs:
+        free_dir = dest if dest.is_dir() else dest.parent
+        try:
+            free = shutil.disk_usage(free_dir).free
+            if total > free:
+                die(f"المساحة غير كافية في الوجهة: المطلوب {human(total)} والمتاح {human(free)}.", 1)
+        except OSError:
+            pass
+
+        for _, d in dirs:
+            try:
+                d.mkdir(exist_ok=True)
+            except OSError as e:
+                die(f"{d}: {e.strerror}", 1)
+
+        name_w = max(16, min(48, console.width - 44))
+        progress = Progress(
+            SpinnerColumn("dots", style=color, finished_text="[green]✔[/]"),
+            TextColumn("{task.description}"),
+            BarColumn(bar_width=None, style="grey23", complete_style=color, finished_style="green"),
+            TextColumn("[magenta]{task.percentage:>3.0f}%"),
+            DownloadColumn(binary_units=True),
+            TransferSpeedColumn(),
+            eta_column(),
+            console=console,
+            expand=True,
+        )
+        n_items = len(items)
+        many = n_items > 1
+        try:
+            if not items:
+                raise StopIteration
+            with progress:
+                overall = progress.add_task(f"[bold {color}]{verb}[/]", total=max(total, 1))
+                current = progress.add_task("", total=1, visible=many)
+                for idx, (kind, src, dst, size) in enumerate(items, 1):
+                    label = f"[dim]{idx}/{n_items}[/] {Text(shorten(src.name, name_w)).markup}"
+                    if many:
+                        progress.reset(current, total=max(size, 1), description=label)
+                    else:
+                        progress.update(overall, description=f"[bold {color}]{verb}[/] {Text(shorten(src.name, name_w)).markup}")
+                    done_here = 0
+
+                    def on_bytes(n):
+                        nonlocal done_here
+                        done_here += n
+                        progress.advance(overall, n)
+                        if many:
+                            progress.advance(current, n)
+
+                    try:
+                        if kind == "link":
+                            copy_link(src, dst)
+                        else:
+                            copy_file(src, dst, on_bytes)
+                        copied_files += 1
+                        copied_bytes += done_here
+                        if move:
+                            os.unlink(src)
+                    except OSError as e:
+                        cleanup_partial()
+                        errors.append((src, e.strerror or str(e)))
+                        # نحافظ على صحة الشريط الإجمالي رغم الفشل
+                        progress.advance(overall, size - done_here)
+                    if many:
+                        progress.update(current, completed=max(size, 1))
+                if many:
+                    progress.update(current, visible=False)
+                if not errors:
+                    progress.update(overall, completed=max(total, 1))
+                progress.update(overall, description=f"[bold green]{done_verb}[/]")
+        except StopIteration:
+            pass
+        except KeyboardInterrupt:
+            cleanup_partial()
+            console.print(f"\n[bold yellow]⏹ أُلغيت العملية[/] — اكتمل {copied_files}/{n_items} ملف ({human(copied_bytes)}).")
+            sys.exit(130)
+
+        # خصائص المجلدات (التواريخ والصلاحيات) ثم حذف المصدر عند النقل
+        for s, d in reversed(dirs):
+            try:
+                shutil.copystat(s, d)
+            except OSError:
+                pass
+            if move:
+                try:
+                    os.rmdir(s)
+                except OSError:
+                    pass  # بقيت فيه ملفات لم تُنقل
+
+    elapsed = time.monotonic() - started
+    summary = Table.grid(padding=(0, 2))
+    summary.add_column(style="dim", justify="right")
+    summary.add_column()
+    if renamed and not items and not dirs:
+        summary.add_row("Items", f"[bold]{renamed}[/]  [dim](same disk — instant)[/]")
+    else:
+        summary.add_row("Files", f"[bold]{copied_files + renamed}[/]" + (f"  [dim]in {len(dirs)} folders[/]" if dirs else ""))
+        summary.add_row("Size", f"[bold]{human(copied_bytes)}[/]")
+        summary.add_row("Time", f"[bold]{duration(elapsed)}[/]")
+        if elapsed > 0.5 and copied_bytes:
+            summary.add_row("Speed", f"[bold]{human(copied_bytes / elapsed)}/s[/]")
+    if n_skipped_existing:
+        summary.add_row("Skipped", f"[yellow]{n_skipped_existing}[/] [dim]already existed[/]")
+    summary.add_row("To", Text(str(dest.resolve()), style="bold"))
+    if errors:
+        summary.add_row("Errors", f"[bold red]{len(errors)}[/]")
+    ok = not errors
+    console.print(Panel(
+        summary,
+        title=f"[bold green]✔ {done_verb}[/]" if ok else f"[bold yellow]⚠ {done_verb} with errors[/]",
+        title_align="left",
+        border_style="green" if ok else "yellow",
+        expand=False,
+        padding=(0, 2),
+    ))
+    for path, why in errors[:20]:
+        console.print(f"  [red]✘[/] {Text(str(path)).markup} [dim]— {why}[/]")
+    if len(errors) > 20:
+        console.print(f"  [dim]… و {len(errors) - 20} أخطاء أخرى[/]")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        cleanup_partial()
+        console.print("\n[bold yellow]⏹ أُلغيت العملية[/]")
+        sys.exit(130)

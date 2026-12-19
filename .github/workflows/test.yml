@@ -1,0 +1,56 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - archlinux:latest
+          - fedora:latest
+          - debian:stable
+          - debian:oldstable
+          - ubuntu:latest
+          - ubuntu:22.04
+    container: ${{ matrix.image }}
+    steps:
+      - name: Fetch the repository
+        run: |
+          if command -v pacman >/dev/null; then pacman -Sy --noconfirm curl tar gzip
+          elif command -v dnf >/dev/null; then dnf install -y curl tar gzip diffutils
+          else apt-get update && apt-get install -y curl tar gzip ca-certificates; fi
+          curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/${GITHUB_SHA}.tar.gz" | tar xz --strip-components=1
+
+      - name: Install
+        run: sh install.sh
+
+      - name: Copy and move
+        run: |
+          set -eux
+          pcp --version
+          mkdir -p t/src/sub t/out
+          head -c 50000000 /dev/urandom > t/src/big.bin
+          head -c 1000 /dev/urandom > "t/src/sub/ملف.dat"
+          ln -s big.bin t/src/link
+          pcp t/src t/out
+          diff -r t/src t/out/src
+          pcp -n t/src t/out
+          pcp -f t/src/big.bin t/out/copy.bin
+          cmp t/src/big.bin t/out/copy.bin
+          pmv t/out/src t/moved
+          test ! -e t/out/src
+          diff -r t/src t/moved
+          mkdir /dev/shm/x && pmv t/moved /dev/shm/x
+          test ! -e t/moved
+          diff -r t/src /dev/shm/x/moved
+
+      - name: Uninstall
+        run: |
+          sh install.sh --uninstall
+          test ! -e /usr/local/bin/pcp
