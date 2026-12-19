@@ -22,7 +22,7 @@ jobs:
     steps:
       - name: Fetch the repository
         run: |
-          if command -v pacman >/dev/null; then pacman -Sy --noconfirm curl tar gzip
+          if command -v pacman >/dev/null; then pacman -Sy --noconfirm curl tar gzip diffutils
           elif command -v dnf >/dev/null; then dnf install -y curl tar gzip diffutils
           else apt-get update && apt-get install -y curl tar gzip ca-certificates; fi
           curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/${GITHUB_SHA}.tar.gz" | tar xz --strip-components=1

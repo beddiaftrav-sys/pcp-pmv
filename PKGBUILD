@@ -9,7 +9,7 @@ license=('MIT')
 depends=('python' 'python-rich')
 conflicts=('pcp')  # Performance Co-Pilot also ships /usr/bin/pcp
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('7566b386549ebdd3fbdfb1cca7fd9854f137d14925639d09cc4b822ea99a94d9')
 
 package() {
     cd "$pkgname-$pkgver"
